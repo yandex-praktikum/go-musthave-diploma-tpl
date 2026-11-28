@@ -7,36 +7,50 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/TimurBattalkhanov/go-musthave-diploma-tpl/internal/auth"
 	mw "github.com/TimurBattalkhanov/go-musthave-diploma-tpl/internal/middleware"
 	"github.com/TimurBattalkhanov/go-musthave-diploma-tpl/internal/models"
 	"github.com/TimurBattalkhanov/go-musthave-diploma-tpl/internal/repository"
-	"github.com/TimurBattalkhanov/go-musthave-diploma-tpl/internal/utils"
+	"github.com/TimurBattalkhanov/go-musthave-diploma-tpl/internal/service"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"go.uber.org/zap"
-	"golang.org/x/crypto/bcrypt"
 )
 
 func NewRouter(store repository.Storage, secret []byte, log *zap.SugaredLogger) http.Handler {
+	userService := &service.UserService{
+		Store:  store,
+		Secret: secret,
+	}
+	orderService := &service.OrderService{
+		Store: store,
+	}
+	balanceService := &service.BalanceService{
+		Store: store,
+	}
+
 	r := chi.NewRouter()
 	r.Use(mw.HTTPLogging(log))
 	r.Use(mw.GzipMiddleware)
 	r.Use(middleware.StripSlashes)
-	r.Post("/api/user/register", registerHandler(store, secret, log))
-	r.Post("/api/user/login", loginHandler(store, secret, log))
+	r.Post("/api/user/register", registerHandler(userService, log))
+	r.Post("/api/user/login", loginHandler(userService, log))
 	r.Group(func(r chi.Router) {
 		r.Use(mw.Auth(secret))
-		r.Post("/api/user/orders", createOrder(store, log))
-		r.Get("/api/user/orders", getOrders(store, log))
-		r.Get("/api/user/balance", getBalance(store, log))
-		r.Post("/api/user/balance/withdraw", withdraw(store, log))
-		r.Get("/api/user/withdrawals", getWithdrawals(store, log))
+		r.Post("/api/user/orders", createOrder(orderService, log))
+		r.Get("/api/user/orders", getOrders(orderService, log))
+		r.Get("/api/user/balance", getBalance(balanceService, log))
+		r.Post("/api/user/balance/withdraw", withdraw(balanceService, log))
+		r.Get("/api/user/withdrawals", getWithdrawals(balanceService, log))
 	})
 	return r
 }
 
-func registerHandler(store repository.Storage, secret []byte, log *zap.SugaredLogger) http.HandlerFunc {
+func setAuth(w http.ResponseWriter, token string) {
+	w.Header().Set("Authorization", "Bearer "+token)
+	http.SetCookie(w, &http.Cookie{Name: "token", Value: token, Path: "/", HttpOnly: true})
+}
+
+func registerHandler(s *service.UserService, log *zap.SugaredLogger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req models.UserRequest
 		dec := json.NewDecoder(r.Body)
@@ -46,17 +60,19 @@ func registerHandler(store repository.Storage, secret []byte, log *zap.SugaredLo
 			return
 		}
 		if req.Password == "" || req.Login == "" {
+			log.Debugw("credentials are missing")
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
-		if err != nil {
-			log.Errorw("Failed to generate bcrypt hash", "error", err)
-			w.WriteHeader(http.StatusInternalServerError)
+
+		token, err := s.Register(r.Context(), req.Login, req.Password)
+		if errors.Is(err, service.ErrPasswordTooLong) {
+			log.Debugw("password too long")
+			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		err = store.RegisterUser(r.Context(), req.Login, string(hash))
 		if errors.Is(err, repository.ErrLoginTaken) {
+			log.Debugw("Failed to register user", "error", err)
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
@@ -65,17 +81,12 @@ func registerHandler(store repository.Storage, secret []byte, log *zap.SugaredLo
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		err = auth.IssueToken(w, req.Login, secret)
-		if err != nil {
-			log.Errorw("Failed to issue token", "error", err)
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
+		setAuth(w, token)
 		w.WriteHeader(http.StatusOK)
 	}
 }
 
-func loginHandler(store repository.Storage, secret []byte, log *zap.SugaredLogger) http.HandlerFunc {
+func loginHandler(s *service.UserService, log *zap.SugaredLogger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req models.UserRequest
 		dec := json.NewDecoder(r.Body)
@@ -88,31 +99,24 @@ func loginHandler(store repository.Storage, secret []byte, log *zap.SugaredLogge
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		passwordHash, err := store.GetPasswordHash(r.Context(), req.Login)
-		if errors.Is(err, repository.ErrUserNotFound) {
+
+		token, err := s.Login(r.Context(), req.Login, req.Password)
+		if errors.Is(err, service.ErrInvalidCredentials) {
+			log.Debugw("Failed to login", "error", err)
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		if err != nil {
-			log.Errorw("Failed to login user", "error", err)
+			log.Errorw("Failed to login", "error", err)
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		if err = bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(req.Password)); err != nil {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		err = auth.IssueToken(w, req.Login, secret)
-		if err != nil {
-			log.Errorw("Failed to issue token", "error", err)
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
+		setAuth(w, token)
 		w.WriteHeader(http.StatusOK)
 	}
 }
 
-func createOrder(store repository.Storage, log *zap.SugaredLogger) http.HandlerFunc {
+func createOrder(s *service.OrderService, log *zap.SugaredLogger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -125,17 +129,17 @@ func createOrder(store repository.Storage, log *zap.SugaredLogger) http.HandlerF
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if !utils.ValidLuhn(number) {
-			w.WriteHeader(http.StatusUnprocessableEntity)
-			return
-		}
-
 		login, ok := mw.LoginFrom(r.Context())
 		if !ok {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		err = store.CreateOrder(r.Context(), number, login)
+
+		err = s.CreateOrder(r.Context(), login, number)
+		if errors.Is(err, service.ErrInvalidOrderNumber) {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
 		if errors.Is(err, repository.ErrOrderIsAlreadyExists) {
 			w.WriteHeader(http.StatusOK)
 			return
@@ -153,14 +157,14 @@ func createOrder(store repository.Storage, log *zap.SugaredLogger) http.HandlerF
 	}
 }
 
-func getOrders(store repository.Storage, log *zap.SugaredLogger) http.HandlerFunc {
+func getOrders(s *service.OrderService, log *zap.SugaredLogger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		login, ok := mw.LoginFrom(r.Context())
 		if !ok {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		orders, err := store.GetOrdersByLogin(r.Context(), login)
+		orders, err := s.GetOrdersByLogin(r.Context(), login)
 		if err != nil {
 			log.Errorw("Failed to get orders by login", "error", err)
 			w.WriteHeader(http.StatusInternalServerError)
@@ -178,7 +182,7 @@ func getOrders(store repository.Storage, log *zap.SugaredLogger) http.HandlerFun
 	}
 }
 
-func getBalance(store repository.Storage, log *zap.SugaredLogger) http.HandlerFunc {
+func getBalance(s *service.BalanceService, log *zap.SugaredLogger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		login, ok := mw.LoginFrom(r.Context())
 		if !ok {
@@ -186,7 +190,7 @@ func getBalance(store repository.Storage, log *zap.SugaredLogger) http.HandlerFu
 			return
 		}
 
-		balance, err := store.GetBalance(r.Context(), login)
+		balance, err := s.GetBalance(r.Context(), login)
 		if err != nil {
 			log.Errorw("Failed to get balance", "error", err)
 			w.WriteHeader(http.StatusInternalServerError)
@@ -201,7 +205,7 @@ func getBalance(store repository.Storage, log *zap.SugaredLogger) http.HandlerFu
 	}
 }
 
-func withdraw(store repository.Storage, log *zap.SugaredLogger) http.HandlerFunc {
+func withdraw(s *service.BalanceService, log *zap.SugaredLogger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		login, ok := mw.LoginFrom(r.Context())
 		if !ok {
@@ -217,16 +221,15 @@ func withdraw(store repository.Storage, log *zap.SugaredLogger) http.HandlerFunc
 			return
 		}
 
-		if !utils.ValidLuhn(req.OrderID) {
+		err := s.Withdraw(r.Context(), login, req)
+		if errors.Is(err, service.ErrInvalidOrderNumber) {
 			w.WriteHeader(http.StatusUnprocessableEntity)
 			return
 		}
-
-		if req.Sum <= 0 {
+		if errors.Is(err, service.ErrInvalidSum) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		err := store.Withdraw(r.Context(), login, req)
 		if errors.Is(err, repository.ErrInsufficientFunds) {
 			w.WriteHeader(http.StatusPaymentRequired)
 			return
@@ -240,14 +243,14 @@ func withdraw(store repository.Storage, log *zap.SugaredLogger) http.HandlerFunc
 	}
 }
 
-func getWithdrawals(store repository.Storage, log *zap.SugaredLogger) http.HandlerFunc {
+func getWithdrawals(s *service.BalanceService, log *zap.SugaredLogger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		login, ok := mw.LoginFrom(r.Context())
 		if !ok {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		rows, err := store.GetWithdrawHistory(r.Context(), login)
+		rows, err := s.GetWithdrawHistory(r.Context(), login)
 		if err != nil {
 			log.Errorw("Failed to get withdrawals", "error", err)
 			w.WriteHeader(http.StatusInternalServerError)

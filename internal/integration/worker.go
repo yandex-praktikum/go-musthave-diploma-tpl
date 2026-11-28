@@ -13,15 +13,19 @@ import (
 	"go.uber.org/zap"
 )
 
+const defaultPollInterval = 5 * time.Second
+
 type Worker struct {
-	client  *resty.Client
-	baseURL string
+	client   *resty.Client
+	baseURL  string
+	interval time.Duration
 }
 
 func NewWorker(client *resty.Client, baseURL string) *Worker {
 	return &Worker{
-		client:  client,
-		baseURL: baseURL,
+		client:   client,
+		baseURL:  baseURL,
+		interval: defaultPollInterval,
 	}
 }
 
@@ -53,7 +57,7 @@ func (w *Worker) getAccrualResponse(ctx context.Context, number string) (*models
 
 func (w *Worker) RunCollector(ctx context.Context, store repository.Storage, log *zap.SugaredLogger, jobs chan []string) {
 	defer close(jobs)
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(w.interval)
 	defer ticker.Stop()
 
 	for {

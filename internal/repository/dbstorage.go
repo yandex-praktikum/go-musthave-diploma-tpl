@@ -65,7 +65,7 @@ func (dbs *DBStorage) GetPasswordHash(ctx context.Context, login string) (string
 	return userHash, err
 }
 
-func (dbs *DBStorage) CreateOrder(ctx context.Context, number string, login string) error {
+func (dbs *DBStorage) CreateOrder(ctx context.Context, login string, number string) error {
 	var owner string
 	res, err := dbs.db.ExecContext(ctx, "INSERT INTO orders (number, login) VALUES ($1, $2) ON CONFLICT(number) DO NOTHING", number, login)
 	if err != nil {
