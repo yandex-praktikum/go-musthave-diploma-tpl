@@ -31,13 +31,22 @@ jobs:
         uses: actions/checkout@v2
 
       - name: Download autotests binaries
-        uses: robinraju/release-downloader@v1.8
-        with:
-          repository: Yandex-Practicum/go-autotests
-          latest: true
-          fileName: "*"
-          out-file-path: .tools
-          token: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        env:
+          SOURCECRAFT_RELEASE_REPOSITORY: practicum/go-autotests
+          SOURCECRAFT_RELEASE_SELECTOR: "latest"
+          SOURCECRAFT_RELEASE_PATTERN: "*"
+          SOURCECRAFT_RELEASE_OUTPUT: ".tools"
+        run: |
+          set -euo pipefail
+          release_ref=$(GIT_TERMINAL_PROMPT=0 git -c credential.helper= ls-remote --exit-code "https://git.sourcecraft.dev/${SOURCECRAFT_RELEASE_REPOSITORY}.git" refs/heads/main | awk 'NR == 1 {print $1}')
+          [[ "$release_ref" =~ ^[0-9a-f]{40}$ ]]
+          release_base="https://raw.sourcecraft.tech/raw/${SOURCECRAFT_RELEASE_REPOSITORY}/${release_ref}/.sourcecraft"
+          release_stage=$(mktemp -d)
+          trap 'rm -rf "$release_stage"' EXIT
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' "$release_base/download-release.sh" -o "$release_stage/download-release.sh"
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' "$release_base/releases.tsv" -o "$release_stage/releases.tsv"
+          bash "$release_stage/download-release.sh" "$release_stage/releases.tsv" "$SOURCECRAFT_RELEASE_SELECTOR" "$SOURCECRAFT_RELEASE_PATTERN" "$SOURCECRAFT_RELEASE_OUTPUT"
 
       - name: Setup autotest binary
         run: |
